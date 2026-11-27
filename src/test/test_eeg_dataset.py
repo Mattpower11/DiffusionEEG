@@ -1,7 +1,3 @@
-"""Valutazione dei modelli BioDiffusion adattati a EEG BCI Competition IV 2b.
-
-Eseguire dalla cartella src: python -m test.test_eeg_dataset --model all
-"""
 from __future__ import annotations
 
 import argparse
@@ -149,14 +145,73 @@ def build_sign_cond(device: torch.device, checkpoint: Path, class_id: int, sampl
 
 
 @torch.inference_mode()
+def sample_ddpm_baseline_1_step(diffusion, classes: torch.Tensor,
+                                *, cond_scale: float,
+                                generator: torch.Generator,
+                                progress_label: str = "") -> torch.Tensor:
+    """DDPM Z-score: solo al primo timestep (T-1) forza x0_hat=0.
+
+    Stesso schema RNG dell'ablazione: x_T e tutti gli z_t usano il medesimo
+    Generator dedicato. I passi successivi usano p_mean_variance() originale,
+    senza clipping. Non modifica lo stato o i pesi di BioDiffusion.
+    """
+    if diffusion.is_ddim_sampling or diffusion.sampling_timesteps != diffusion.num_timesteps:
+        raise ValueError("baseline_1_step richiede DDPM completo (1000 passi), non DDIM")
+    if diffusion.objective != "pred_noise":
+        raise ValueError("baseline_1_step richiede objective='pred_noise'")
+
+    shape = (classes.shape[0], diffusion.channels, diffusion.seq_length)
+    x = torch.randn(shape, device=classes.device, generator=generator)
+    for t in range(diffusion.num_timesteps - 1, -1, -1):
+        times = torch.full((len(classes),), t, dtype=torch.long, device=classes.device)
+        if t == diffusion.num_timesteps - 1:
+            mean, _, logvar = diffusion.q_posterior(
+                x_start=torch.zeros_like(x), x_t=x, t=times
+            )
+        else:
+            mean, _, logvar, _ = diffusion.p_mean_variance(
+                x, times, classes, cond_scale, clip_denoised=False
+            )
+        if t > 0:
+            noise = torch.randn(x.shape, device=x.device, dtype=x.dtype,
+                                generator=generator)
+            x = mean + (0.5 * logvar).exp() * noise
+        else:
+            x = mean
+        if not bool(torch.isfinite(x).all()):
+            raise ValueError(f"NaN/Inf nel DDPM baseline_1_step al timestep {t}")
+        if progress_label and (t == diffusion.num_timesteps - 1 or t == 0 or (t + 1) % 250 == 0):
+            print(f"[DDPM baseline_1_step] {progress_label} t={t}", flush=True)
+    return x
+
+
+@torch.inference_mode()
 def generate_cls_free(diffusion, labels: torch.Tensor, device: torch.device,
-                      batch_size: int, cond_scale: float) -> torch.Tensor:
+                      batch_size: int, cond_scale: float,
+                      *, sampling_mode: str = "original", seed: int = 42,
+                      class_id: int = 0) -> torch.Tensor:
+    """Genera EEG direttamente in Z-score (modello riaddestrato).
+
+    Il ramo originale mantiene diffusion.sample() invariato; il ramo corretto
+    riproduce il criterio di seed dell'ablazione: seed + 100000 * classe + start.
+    """
+    if sampling_mode not in ("original", "baseline_1_step"):
+        raise ValueError(f"Modalita' Label-conditional sconosciuta: {sampling_mode}")
     generated = []
     for i in range(0, len(labels), batch_size):
-        part = diffusion.sample(classes=labels[i:i + batch_size].to(device), cond_scale=cond_scale)
-        # Nella versione consegnata, sample() applica unnormalize_to_zero_to_one
-        # anche se il training riceveva direttamente i segnali EEG standardizzati.
-        # Riporta l'output alla scala grezza prodotta dalla diffusione (non clip).
+        batch_labels = labels[i:i + batch_size].to(device)
+        if sampling_mode == "original":
+            part = diffusion.sample(classes=batch_labels, cond_scale=cond_scale)
+        else:
+            generator = torch.Generator(device=device)
+            generator.manual_seed(seed + 100000 * class_id + i)
+            part = sample_ddpm_baseline_1_step(
+                diffusion, batch_labels, cond_scale=cond_scale, generator=generator,
+                progress_label=(f"classe={class_id} batch={i // batch_size + 1}/"
+                                f"{(len(labels) + batch_size - 1) // batch_size}")
+            )
+        # Il modello Z-score restituisce direttamente la scala del dataset.
+        # NON applicare (part * 2 - 1) o altre trasformazioni.
         generated.append(part.cpu())
     return torch.cat(generated, dim=0)
 
@@ -248,6 +303,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--sampling-timesteps", type=int, default=None,
                    help="Se inferiore al training passa da DDPM a DDIM: usare solo per prove esplicite")
+    p.add_argument("--sampling-mode", choices=("original", "baseline_1_step"),
+                   default="original",
+                   help="Solo Label-conditional Z-score. baseline_1_step impone x0_hat=0 soltanto a t=999 (richiede DDPM 1000)")
     p.add_argument("--cond-scale", type=float, default=None)
     p.add_argument("--snr-db", type=float, default=None)
     p.add_argument("--ds-epochs", type=int, default=None)
@@ -286,6 +344,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     else:
         args.output_dir = args.output_dir.expanduser().resolve()
     args.data_dir = _resolve_source_path(config.data_dir) if args.data_dir is None else args.data_dir.expanduser().resolve()
+    if args.sampling_mode == "baseline_1_step":
+        if args.model not in ("cls_free", "all"):
+            p.error("--sampling-mode baseline_1_step richiede --model cls_free oppure all")
+        if args.cls_free_clip_study:
+            p.error("baseline_1_step non si combina con --cls-free-clip-study")
+        if not args.ds_only and args.class_free_checkpoint is None:
+            p.error("baseline_1_step richiede --class-free-checkpoint con il checkpoint Z-score")
+        if not args.ds_only:
+            cls_steps = args.sampling_timesteps or CLS_CFG.test_sampling_timesteps
+            if cls_steps != CLS_DIFFUSION_STEPS:
+                p.error("baseline_1_step richiede --sampling-timesteps 1000 (DDPM completo)")
     if args.cls_free_clip_study and args.model != "cls_free":
         p.error("--cls-free-clip-study richiede --model cls_free")
     if args.cls_free_clip_study and args.ds_only:
@@ -351,13 +420,21 @@ def evaluate(args: argparse.Namespace) -> pd.DataFrame:
         print(f"Label-conditional sampling: {'DDPM' if steps == CLS_DIFFUSION_STEPS else 'DDIM'}, {steps} passi")
         diffusion = build_cls_free(device, cp, steps)
         used_checkpoints['cls_free'] = str(cp)
-        samplers['cls_free'] = {"method": "DDPM" if steps == CLS_DIFFUSION_STEPS else "DDIM", "steps": steps}
+        samplers['cls_free'] = {"method": "DDPM" if steps == CLS_DIFFUSION_STEPS else "DDIM", "steps": steps,
+                                "sampling_mode": args.sampling_mode,
+                                "baseline_timestep": 999 if args.sampling_mode == "baseline_1_step" else None}
+        print(f"Label-conditional mode: {args.sampling_mode}", flush=True)
         for cid in class_ids:
             real, labels, indexes = subsets[cid]
             torch.manual_seed(args.seed + 100 + cid)
             if device.type == "cuda": torch.cuda.manual_seed_all(args.seed + 100 + cid)
-            fake = generate_cls_free(diffusion, labels, device, args.batch_size, args.cond_scale)
-            path = output_dir / "cls_free" / CLASS_NAMES[cid]
+            fake = generate_cls_free(diffusion, labels, device, args.batch_size,
+                                     args.cond_scale, sampling_mode=args.sampling_mode,
+                                     seed=args.seed, class_id=cid)
+            path = output_dir / "cls_free"
+            if args.sampling_mode != "original":
+                path = path / args.sampling_mode
+            path = path / CLASS_NAMES[cid]
             path.mkdir(parents=True, exist_ok=True)
             for name, arr in (("real.npy", real.numpy()), ("generated.npy", fake.numpy()),
                               ("labels.npy", labels.numpy()), ("test_indices.npy", indexes)):
@@ -365,7 +442,7 @@ def evaluate(args: argparse.Namespace) -> pd.DataFrame:
             save_example_plot(real, fake, path / "example.png")
             rows.append(evaluate_pair("cls_free", cid, real, fake, device,
                                       args.seed, args.ds_epochs, args.skip_discriminative,
-                                      (output_dir / "ds_diagnostics" / "cls_free" / CLASS_NAMES[cid])
+                                      (output_dir / "ds_diagnostics" / "cls_free" / args.sampling_mode / CLASS_NAMES[cid])
                                       if args.ds_diagnostics else None))
         del diffusion
 
@@ -400,7 +477,9 @@ def evaluate(args: argparse.Namespace) -> pd.DataFrame:
             del diffusion
 
     results = add_aggregates(pd.DataFrame(rows))
-    results.to_csv(output_dir / "metrics.csv", index=False)
+    summary_name = ("metrics_baseline_1_step.csv" if args.sampling_mode == "baseline_1_step"
+                    else "metrics.csv")
+    results.to_csv(output_dir / summary_name, index=False)
     metadata = {
         "dataset": str(args.data_dir / "test"),
         "models": args.model, "classes": class_ids,
@@ -410,11 +489,17 @@ def evaluate(args: argparse.Namespace) -> pd.DataFrame:
         "cond_scale": args.cond_scale if args.model != 'sign_cond' else None,
         "ds_epochs": None if args.skip_discriminative else args.ds_epochs,
         "checkpoints": used_checkpoints, "sampling": samplers,
+        "label_sampling_mode": args.sampling_mode if args.model != "sign_cond" else None,
+        "label_sampling_scale": "EEG Z-score (no additional conversion)",
+        "baseline_rng": ("seed + 100000 * class_id + batch_start, same generator for xT and each z_t"
+                         if args.sampling_mode == "baseline_1_step" else None),
         "metrics": {"wavelet_coherence": "Original repository Morlet CWT implementation; higher is better",
                     "discriminative_score": "Original repository LSTM |accuracy-0.5|; closer to 0 is better"},
         "note": "Label-conditioned samples are independent of test samples: paired WCS is descriptive, not reconstruction accuracy."
     }
-    (output_dir / "evaluation.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+    meta_name = ("evaluation_baseline_1_step.json" if args.sampling_mode == "baseline_1_step"
+                 else "evaluation.json")
+    (output_dir / meta_name).write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
     return results
 
 
@@ -597,7 +682,10 @@ def evaluate_ds_only(args: argparse.Namespace) -> pd.DataFrame:
     rows = []
     for model_name in model_names:
         for class_id in class_ids:
-            folder = output_dir / model_name / CLASS_NAMES[class_id]
+            folder = output_dir / model_name
+            if model_name == "cls_free" and args.sampling_mode != "original":
+                folder = folder / args.sampling_mode
+            folder = folder / CLASS_NAMES[class_id]
             real_path, fake_path = folder / "real.npy", folder / "generated.npy"
             if not real_path.is_file():
                 raise FileNotFoundError(f"EEG reali assenti: {real_path}")
