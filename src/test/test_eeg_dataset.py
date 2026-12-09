@@ -275,6 +275,92 @@ def evaluate_pair(model_name: str, class_id: int,
     }
 
 
+
+def signal_reconstruction_diagnostics(
+    real: torch.Tensor, condition: torch.Tensor, generated: torch.Tensor,
+    *, class_id: int, test_indices: np.ndarray, snr_db: float,
+    generated_wcs: float, generated_wcs_channels: Sequence[float],
+) -> tuple[dict, list[dict]]:
+    """Diagnostiche *appaiate* Signal-conditional; non altera WCS o DS originali.
+
+    Il rumore SNR e' quello effettivamente ottenuto, non soltanto il target nominale.
+    Gli RMSE globali sono calcolati su tutti i campioni/canali/tempi; la frazione
+    migliorata e' calcolata sui singoli EEG, quindi ha un denominatore esplicito.
+    """
+    if real.shape != condition.shape or real.shape != generated.shape:
+        raise ValueError("Real, condition e generated devono avere la stessa forma")
+    if real.ndim != 3 or real.shape[1] != 3:
+        raise ValueError(f"Attesa forma (N, 3, T), ricevuta {tuple(real.shape)}")
+    if len(test_indices) != len(real):
+        raise ValueError("Numero di indici di test non coerente con i segnali")
+    if not (torch.isfinite(real).all() and torch.isfinite(condition).all()
+            and torch.isfinite(generated).all()):
+        raise ValueError("Valori NaN/Inf nel confronto della ricostruzione")
+
+    source = real.detach().cpu().double()
+    degraded = condition.detach().cpu().double()
+    reconstructed = generated.detach().cpu().double()
+    delta_before = degraded - source
+    delta_after = reconstructed - source
+
+    before_each = delta_before.square().mean(dim=(1, 2)).sqrt().numpy()
+    after_each = delta_after.square().mean(dim=(1, 2)).sqrt().numpy()
+    before_per_ch = delta_before.square().mean(dim=-1).sqrt().numpy()
+    after_per_ch = delta_after.square().mean(dim=-1).sqrt().numpy()
+
+    signal_powers = source.square().mean(dim=(1, 2)).numpy()
+    noise_powers = delta_before.square().mean(dim=(1, 2)).numpy()
+    snr_actual = 10.0 * np.log10(
+        np.maximum(signal_powers, np.finfo(float).tiny) /
+        np.maximum(noise_powers, np.finfo(float).tiny)
+    )
+
+    before_rmse = float(delta_before.square().mean().sqrt())
+    after_rmse = float(delta_after.square().mean().sqrt())
+    wcs_before = Utility.wavelet_coherence_score(source.numpy(), degraded.numpy())
+    wc_before_channels = [
+        Utility.wavelet_coherence_score(source.numpy(), degraded.numpy(), ch)
+        for ch in range(3)
+    ]
+    improved = after_each < before_each
+    summary = {
+        "Model": "sign_cond", "Class ID": class_id,
+        "Class": CLASS_NAMES[class_id], "Samples": len(source),
+        "Nominal SNR dB": float(snr_db),
+        "Observed SNR dB Mean": float(np.mean(snr_actual)),
+        "RMSE Before": before_rmse,
+        "RMSE After": after_rmse,
+        "RMSE Reduction Percent": (100.0 * (before_rmse - after_rmse) / before_rmse
+                                   if before_rmse > 0 else float("nan")),
+        "RMSE Improved Samples": int(improved.sum()),
+        "RMSE Improved Fraction": float(improved.mean()),
+        "WCS Before": float(wcs_before),
+        "WCS After": float(generated_wcs),
+        "WCS Delta": float(generated_wcs - wcs_before),
+    }
+    for ch, name in enumerate(("C3", "Cz", "C4")):
+        summary[f"RMSE Before {name}"] = float(delta_before[:, ch].square().mean().sqrt())
+        summary[f"RMSE After {name}"] = float(delta_after[:, ch].square().mean().sqrt())
+        summary[f"WCS Before {name}"] = float(wc_before_channels[ch])
+        summary[f"WCS After {name}"] = float(generated_wcs_channels[ch])
+
+    rows = []
+    for i, index in enumerate(test_indices):
+        row = {
+            "Class ID": int(class_id), "Class": CLASS_NAMES[class_id],
+            "Selected Position": i, "Test Index": int(index),
+            "Observed SNR dB": float(snr_actual[i]),
+            "RMSE Before": float(before_each[i]),
+            "RMSE After": float(after_each[i]),
+            "RMSE Improved": bool(improved[i]),
+        }
+        for ch, name in enumerate(("C3", "Cz", "C4")):
+            row[f"RMSE Before {name}"] = float(before_per_ch[i, ch])
+            row[f"RMSE After {name}"] = float(after_per_ch[i, ch])
+        rows.append(row)
+    return summary, rows
+
+
 def add_aggregates(frame: pd.DataFrame) -> pd.DataFrame:
     rows = []
     metric_columns = ("Wavelet Coherence", "Discriminative Score", "WC C3", "WC Cz", "WC C4")
@@ -408,6 +494,8 @@ def evaluate(args: argparse.Namespace) -> pd.DataFrame:
     output_dir = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
     rows = []
+    reconstruction_summary_rows = []
+    reconstruction_sample_rows = []
     used_checkpoints = {}
     samplers = {}
 
@@ -470,11 +558,32 @@ def evaluate(args: argparse.Namespace) -> pd.DataFrame:
                               ("test_indices.npy", indexes)):
                 np.save(path / name, arr)
             save_example_plot(real, fake, path / "example.png", condition, args.snr_db)
-            rows.append(evaluate_pair("sign_cond", cid, real, fake, device,
-                                      args.seed, args.ds_epochs, args.skip_discriminative,
-                                      (output_dir / "ds_diagnostics" / "sign_cond" / CLASS_NAMES[cid])
-                                      if args.ds_diagnostics else None))
+            metric_row = evaluate_pair("sign_cond", cid, real, fake, device,
+                                       args.seed, args.ds_epochs, args.skip_discriminative,
+                                       (output_dir / "ds_diagnostics" / "sign_cond" / CLASS_NAMES[cid])
+                                       if args.ds_diagnostics else None)
+            rows.append(metric_row)
+            reconstruction_row, sample_rows = signal_reconstruction_diagnostics(
+                real, condition, fake, class_id=cid, test_indices=indexes,
+                snr_db=args.snr_db,
+                generated_wcs=metric_row["Wavelet Coherence"],
+                generated_wcs_channels=[metric_row["WC C3"], metric_row["WC Cz"], metric_row["WC C4"]],
+            )
+            reconstruction_summary_rows.append(reconstruction_row)
+            reconstruction_sample_rows.extend(sample_rows)
+            print(f"[Signal-conditional {CLASS_NAMES[cid]}] "
+                  f"RMSE {reconstruction_row['RMSE Before']:.4f} -> "
+                  f"{reconstruction_row['RMSE After']:.4f}; "
+                  f"migliorati {reconstruction_row['RMSE Improved Samples']}/{len(real)}; "
+                  f"WCS {reconstruction_row['WCS Before']:.4f} -> "
+                  f"{reconstruction_row['WCS After']:.4f}", flush=True)
             del diffusion
+
+    if reconstruction_summary_rows:
+        pd.DataFrame(reconstruction_summary_rows).to_csv(
+            output_dir / "signal_reconstruction_summary.csv", index=False)
+        pd.DataFrame(reconstruction_sample_rows).to_csv(
+            output_dir / "signal_reconstruction_samples.csv", index=False)
 
     results = add_aggregates(pd.DataFrame(rows))
     summary_name = ("metrics_baseline_1_step.csv" if args.sampling_mode == "baseline_1_step"
@@ -494,7 +603,12 @@ def evaluate(args: argparse.Namespace) -> pd.DataFrame:
         "baseline_rng": ("seed + 100000 * class_id + batch_start, same generator for xT and each z_t"
                          if args.sampling_mode == "baseline_1_step" else None),
         "metrics": {"wavelet_coherence": "Original repository Morlet CWT implementation; higher is better",
-                    "discriminative_score": "Original repository LSTM |accuracy-0.5|; closer to 0 is better"},
+                    "discriminative_score": "Original repository LSTM |accuracy-0.5|; closer to 0 is better",
+                    "signal_reconstruction": (
+                        "Signal-conditional only: paired RMSE on Z-score EEG, WCS before/after; "
+                        "RMSE improvement fraction uses per-EEG RMSE across C3/Cz/C4. "
+                        "Diagnostic metrics, not replacements for BioDiffusion WCS/DS."
+                    )},
         "note": "Label-conditioned samples are independent of test samples: paired WCS is descriptive, not reconstruction accuracy."
     }
     meta_name = ("evaluation_baseline_1_step.json" if args.sampling_mode == "baseline_1_step"
